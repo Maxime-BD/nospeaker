@@ -1,4 +1,5 @@
 build/
 nospeaker
+live/trackpad-music
 .DS_Store
 dist/

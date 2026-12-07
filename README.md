@@ -138,7 +138,24 @@ line as it speaks.
 
 **The code.** One Swift file, [nospeaker.swift](nospeaker.swift), with no dependencies.
 
-## 06 / caveats
+## 06 / live mode: BlackHole → trackpad
+
+Want the trackpad to play *your* music instead of a scripted voice? [live/](live/) has
+`trackpad-music`, which listens to a BlackHole loopback and drives the same haptic motor with the
+bass, melody and transients of whatever is playing.
+
+```sh
+brew install blackhole-2ch          # once
+cd live && ./build.sh
+./trackpad-music                    # play something into BlackHole first
+```
+
+Set your music app's output to BlackHole (or to a Multi-Output Device that also feeds your
+speakers), then run it. `--demo` plays a short test song into BlackHole so you can hear the whole
+chain without another app. See [live/README.md](live/README.md) for the routing details and all the
+options.
+
+## 07 / caveats
 
 - **Is it safe?** It never drives the motor past its normal maximum strength. Going past it is possible and
   louder, but the driver starts to stall, so nospeaker doesn't.
