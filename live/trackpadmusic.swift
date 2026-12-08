@@ -282,6 +282,7 @@ final class Analyzer {
     let bassGain: Double
     let midGain: Double
     let highGain: Double
+    let clarity: Double
 
     private var level: Float = 0
     private var punch: Double = 0
@@ -289,12 +290,13 @@ final class Analyzer {
     private var previousTones: [Peak] = []
     private var peakDb: Double = -120
 
-    init(sampleRate: Double, voices: Int, bassGain: Double, midGain: Double, highGain: Double) {
+    init(sampleRate: Double, voices: Int, bassGain: Double, midGain: Double, highGain: Double, clarity: Double) {
         self.sampleRate = sampleRate
         self.voices = voices
         self.bassGain = bassGain
         self.midGain = midGain
         self.highGain = highGain
+        self.clarity = clarity
         log2n = vDSP_Length(log2(Double(size)).rounded())
         fftSetup = vDSP_create_fftsetup(log2n, FFTRadix(kFFTRadix2))!
         var w = [Float](repeating: 0, count: size)
@@ -327,22 +329,48 @@ final class Analyzer {
         return magnitudes
     }
 
-    /// Strongest local maxima in a band, at least a minor third apart, by weighted magnitude.
-    private func peaks(_ spectrum: [Float], lo: Double, hi: Double, count: Int, gain: Double, minRatio: Double) -> [Peak] {
+    /// Spectral flatness in [0, 1]: near 1 is noise-like (cymbals, distortion, breath), near 0 is
+    /// tonal (a note, a bass line). The motor turns noise into a buzz, so we use this to stay quiet
+    /// on broadband frames instead of amplifying them.
+    private func flatness(_ s: [Float], lo: Double, hi: Double) -> Double {
+        let binHz = sampleRate / Double(size)
+        let a = max(2, Int(lo / binHz)), b = min(size / 2 - 2, Int(hi / binHz))
+        guard b > a else { return 1 }
+        var logSum = 0.0, sum = 0.0, count = 0.0
+        for i in a...b {
+            let value = Double(s[i]) + 1e-12
+            logSum += log(value)
+            sum += value
+            count += 1
+        }
+        let arithmetic = sum / count
+        return arithmetic > 0 ? clamp(exp(logSum / count) / arithmetic, 0, 1) : 1
+    }
+
+    /// Strongest local maxima in a band, at least `minRatio` apart. A peak must clear both the
+    /// band's loudest bin and its average, which rejects the ragged bumps of a noisy spectrum.
+    private func peaks(_ spectrum: [Float], lo: Double, hi: Double, count: Int,
+                       gain: Double, minRatio: Double, prominence: Double = 2.0) -> [Peak] {
         let binHz = sampleRate / Double(size)
         let loBin = max(2, Int(lo / binHz))
         let hiBin = min(size / 2 - 2, Int(hi / binHz))
         guard hiBin > loBin, count > 0 else { return [] }
 
         var bandMax: Float = 0
-        for i in loBin...hiBin { bandMax = max(bandMax, spectrum[i]) }
+        var bandSum = 0.0
+        for i in loBin...hiBin {
+            bandMax = max(bandMax, spectrum[i])
+            bandSum += Double(spectrum[i])
+        }
         guard bandMax > 1e-9 else { return [] }
+        let bandMean = bandSum / Double(hiBin - loBin + 1)
+        let gate = max(Double(bandMax) * 0.14, bandMean * prominence)
 
         var candidates: [(hz: Double, amp: Double, score: Double)] = []
         for i in loBin...hiBin {
             let a = spectrum[i - 1], b = spectrum[i], c = spectrum[i + 1]
             guard b >= a, b > c else { continue }
-            guard b >= bandMax * 0.10 else { continue }
+            guard Double(b) >= gate else { continue }
             let denominator = a - 2 * b + c
             var offset = 0.0
             if abs(denominator) > 1e-9 { offset = Double(0.5 * (a - c) / denominator) }
@@ -360,6 +388,47 @@ final class Analyzer {
         return chosen
     }
 
+    /// True when two notes form a simple interval (octave, fifth, fourth, third). Consonant pairs
+    /// beat less on the motor and sound like two notes instead of a growl.
+    private func isConsonant(_ a: Double, _ b: Double) -> Bool {
+        let ratio = a > b ? a / b : b / a
+        let simple = [2.0, 1.5, 4.0 / 3.0, 1.25, 1.2, 3.0]
+        return simple.contains { abs(ratio - $0) < 0.045 }
+    }
+
+    /// Melody peaks above the bass. Harmonic multiples of the bass are dropped: replaying them only
+    /// thickens the low end into mud.
+    private func melody(_ spectrum: [Float], bassHz: Double?, count: Int, gain: Double) -> [Peak] {
+        guard count > 0 else { return [] }
+        var found = peaks(spectrum, lo: 250, hi: 3800, count: count * 3, gain: 1,
+                          minRatio: 1.12, prominence: 2.4)
+        if let bassHz, bassHz > 0 {
+            found.removeAll { peak in
+                let multiple = peak.hz / bassHz
+                let nearest = multiple.rounded()
+                return nearest >= 2 && nearest <= 4 && abs(multiple - nearest) < 0.045
+            }
+        }
+        found.sort { $0.amp > $1.amp }
+        guard let first = found.first else { return [] }
+
+        var chosen = [first]
+        if count > 1 {
+            var pool = Array(found.dropFirst())
+            while chosen.count < count, !pool.isEmpty {
+                let candidate = pool.removeFirst()
+                if chosen.contains(where: { abs(log($0.hz / candidate.hz)) < log(1.06) }) { continue }
+                // Take a consonant interval, or a note that is clearly present (not a stray bump).
+                if isConsonant(candidate.hz, first.hz) || candidate.amp >= first.amp * 0.55 {
+                    chosen.append(candidate)
+                }
+            }
+        }
+        return chosen.prefix(count).map {
+            Peak(hz: $0.hz, amp: $0.amp * ($0.hz < 1500 ? midGain : highGain) * gain)
+        }
+    }
+
     /// Returns tones and an overall level, or nil when the input is silent.
     /// Loopback levels vary enormously between devices (a 64-channel BlackHole can be 40 dB quieter
     /// than a 2-channel one), so the level is mapped relative to a slowly decaying recent peak.
@@ -374,30 +443,60 @@ final class Analyzer {
             if db > peakDb { peakDb = db } else { peakDb = max(db, peakDb - 0.015) }
         }
         let reference = max(peakDb, db)
-        let offset = 20 * log10(max(gain, 0.001))
-        let normalized = clamp((db - (reference - 26) + offset) / 26, 0, 1)
-        var target = Float(pow(normalized, 1.2))
 
         let spectrum = spectrum(slice)
 
-        // Bass: 65–260 Hz, one voice, a little louder because the motor feels it more than it radiates it.
-        let bass = peaks(spectrum, lo: 65, hi: 260, count: 1, gain: bassGain, minRatio: 1.0)
-        let rest = peaks(spectrum, lo: 260, hi: 3800, count: max(0, voices - 1), gain: 1, minRatio: 1.18)
-            .map { Peak(hz: $0.hz, amp: $0.amp * ($0.hz < 1500 ? midGain : highGain)) }
+        // Trust tonal frames, stay quiet on noise. `clarity` moves the cutoff: higher clarity is
+        // stricter, which is clearer on dense music but drops more of the mix.
+        let flat = flatness(spectrum, lo: 150, hi: 4000)
+        let limit = 0.50 - 0.30 * clarity
+        let tonality = clamp((limit - flat) / max(0.08, limit * 0.9), 0, 1)
+
+        // Loudness relative to the recent peak, scaled by how tonal the frame is. Without the
+        // tonality factor, a quiet noisy passage gets amplified to full strength and turns to mush.
+        let offset = 20 * log10(max(gain, 0.001))
+        let normalized = clamp((db - (reference - 24) + offset) / 24, 0, 1)
+        var target = Float(pow(normalized, 1.15) * tonality)
+
+        // Bass: 55–240 Hz, one voice, a little louder because the motor feels it more than it radiates.
+        let bass = peaks(spectrum, lo: 55, hi: 240, count: 1, gain: bassGain,
+                         minRatio: 1.0, prominence: 2.2)
+
+        // Fewer melody notes when the frame is only partly tonal; none when it is mostly noise.
+        var melodyVoices = voices
+        if tonality < 0.30 {
+            melodyVoices = 0
+        } else if tonality < 0.60 {
+            melodyVoices = min(1, voices)
+        }
+        let rest = melody(spectrum, bassHz: bass.first?.hz, count: melodyVoices, gain: 1)
 
         var tones = bass + rest
-        // Keep the tone set stable from frame to frame: if a new peak is very close to an old one,
-        // keep the old frequency but take the new amplitude. Small jumps sound like clicks.
-        for i in tones.indices {
-            if let old = previousTones.first(where: { abs(log($0.hz / tones[i].hz)) < log(1.06) }) {
-                tones[i].hz = old.hz
+        // Avoid two almost-identical notes, which beat into a buzz rather than a chord.
+        if tones.count > 1 {
+            var unique: [Peak] = []
+            for tone in tones {
+                if unique.contains(where: { abs(log($0.hz / tone.hz)) < log(1.03) }) { continue }
+                unique.append(tone)
             }
+            tones = unique
+        }
+
+        // Glide toward the new pitch instead of jumping: at most ~6% per frame, so a moving melody
+        // is a smooth swoop and a held note stays put.
+        let maxStep = log(1.06)
+        for i in tones.indices {
+            guard let previous = previousTones.min(by: {
+                abs(log($0.hz / tones[i].hz)) < abs(log($1.hz / tones[i].hz))
+            }), abs(log(previous.hz / tones[i].hz)) < log(1.4) else { continue }
+            let step = clamp(log(tones[i].hz / previous.hz), -maxStep, maxStep)
+            tones[i].hz = previous.hz * exp(step)
         }
         previousTones = tones
 
         // Kick detection: a jump in low-frequency energy in this frame.
         let binHz = sampleRate / Double(size)
-        let lowA = max(2, Int(55 / binHz)), lowB = min(size / 2 - 1, Int(260 / binHz))
+        let lowA = max(2, Int(55 / binHz)), lowB = min(size / 2 - 1, Int(240 / binHz))
         var lowEnergy: Float = 0
         for i in lowA...lowB { lowEnergy += spectrum[i] }
         let lowDb = 20 * log10(max(Double(lowEnergy), 1e-9))
@@ -405,18 +504,20 @@ final class Analyzer {
         previousBass = lowDb
         punch *= 0.86
 
-        target *= Float(1 + 0.35 * punch)
+        target *= Float(1 + 0.4 * punch)
         level += (target - level) * (target > level ? 0.55 : 0.18)
         level = min(level, 1)
 
-        let floor = max(-86.0, reference - 34)
+        let floor = max(-88.0, reference - 32)
         if db < floor || level < 0.02 || tones.isEmpty { return nil }
+        if tonality < 0.12 && punch < 0.2 { return nil }
 
-        // The motor mixes tones; keep their amplitudes relative and never above 1 in total.
-        let sum = max(tones.reduce(0) { $0 + $1.amp }, 1e-9)
-        tones = tones.map { Peak(hz: $0.hz, amp: $0.amp / sum) }
+        // Balance the mix with a square-root compression: a melody that is much quieter than the
+        // bass in the raw spectrum would otherwise be buried, leaving only a thump. The motor
+        // re-normalizes the mix, so this only decides how the notes share it.
+        let sum = max(tones.reduce(0) { $0 + sqrt(max($1.amp, 0)) }, 1e-9)
+        tones = tones.map { Peak(hz: $0.hz, amp: sqrt(max($0.amp, 0)) / sum) }
 
-        // A kick you can feel: the level boost above does the punch, and the bass voice follows it.
         return (tones.sorted { $0.hz < $1.hz }, level, db)
     }
 }
@@ -764,11 +865,12 @@ func usage() -> Never {
       --list             list audio devices and trackpads, then exit
       --demo             play a short test song through BlackHole (loops until Ctrl-C)
       --gain <x>         input gain before the haptic mapping (default 1.0, try 0.5–2)
-      --voices <n>       melody tones per frame, 1–5 (default 3)
+      --voices <n>       melody notes per frame, 1–4 (default 2)
       --rate <hz>        haptic frames per second, 40–140 (default 95)
       --bass <x>         bass emphasis (default 1.2)
       --mid <x>          mid emphasis (default 0.9)
       --high <x>         high emphasis (default 0.55)
+      --clarity <x>      tonal strictness, 0–1 (default 0.6; higher = cleaner, drops more noise)
       --external         play through an external Magic Trackpad, not the built-in one
       --quiet            no status line
       --help             this
@@ -795,18 +897,20 @@ if quiet { statusEnabled = false }
 
 let deviceOption = option("--device", example: "BlackHole")
 let gain = Double(option("--gain", example: "1.2") ?? "1.0") ?? 1.0
-let voices = Int(option("--voices", example: "3") ?? "3") ?? 3
+let voices = Int(option("--voices", example: "2") ?? "2") ?? 2
 let rate = Double(option("--rate", example: "95") ?? "95") ?? 95
 let bassGain = Double(option("--bass", example: "1.2") ?? "1.2") ?? 1.2
 let midGain = Double(option("--mid", example: "0.9") ?? "0.9") ?? 0.9
 let highGain = Double(option("--high", example: "0.55") ?? "0.55") ?? 0.55
+let clarity = Double(option("--clarity", example: "0.6") ?? "0.6") ?? 0.6
 
 if !args.isEmpty && !listOnly {
     usageError("unknown option: \(args[0])")
 }
-guard (1...5).contains(voices) else { usageError("--voices must be between 1 and 5.") }
+guard (1...4).contains(voices) else { usageError("--voices must be between 1 and 4.") }
 guard (40...140).contains(rate) else { usageError("--rate must be between 40 and 140.") }
 guard gain > 0, gain <= 4 else { usageError("--gain must be greater than 0 and at most 4.") }
+guard clarity >= 0, clarity <= 1 else { usageError("--clarity must be between 0 and 1.") }
 
 if listOnly {
     print("")
@@ -849,7 +953,8 @@ let captureDevice = findLoopback(preferred: deviceOption) ?? {
 let motor = openMotor(preferExternal: external)
 let capture = AudioCapture(device: captureDevice)
 let analyzer = Analyzer(sampleRate: capture.sampleRate, voices: voices,
-                        bassGain: bassGain, midGain: midGain, highGain: highGain)
+                        bassGain: bassGain, midGain: midGain, highGain: highGain,
+                        clarity: clarity)
 
 let hop = 1 / rate
 let hopMilliseconds = hop * 1000

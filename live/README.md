@@ -67,18 +67,20 @@ trackpad-music [options]
   --list             list audio devices and trackpads, then exit
   --demo             play a short test song through BlackHole (loops until Ctrl-C)
   --gain <x>         input gain before the haptic mapping (default 1.0, try 0.5–2)
-  --voices <n>       melody tones per frame, 1–5 (default 3)
+  --voices <n>       melody notes per frame, 1–4 (default 2)
   --rate <hz>        haptic frames per second, 40–140 (default 95)
   --bass <x>         bass emphasis (default 1.2)
   --mid <x>          mid emphasis (default 0.9)
   --high <x>         high emphasis (default 0.55)
+  --clarity <x>      tonal strictness, 0–1 (default 0.6; higher = cleaner, drops more noise)
   --external         play through an external Magic Trackpad, not the built-in one
   --quiet            no status line
   --help
 ```
 
-Start with defaults; if nothing is felt, raise `--gain` or `--bass`. `--rate` trades CPU for
-smoothness (95 Hz is a good default). While it runs, a status line shows a level bar and the tones
+Start with defaults; if nothing is felt, raise `--gain` or `--bass`. If it sounds buzzy on dense
+music, raise `--clarity`; if too much of the mix disappears, lower it. `--rate` trades CPU for
+smoothness (95 Hz is a good default). While it runs, a status line shows a level bar and the notes
 currently being played.
 
 `--demo` synthesizes a short song and writes it into BlackHole itself, so you can test the whole
@@ -90,11 +92,15 @@ chain — capture, analysis, haptics — without opening another app. It loops u
   thread only downmixes the first two channels to mono and pushes samples into a lock-free-ish ring
   buffer (a `trylock`, so a busy reader drops a block instead of stalling the audio thread).
 - **Analysis** — a separate thread runs a 2048-point Hann-windowed FFT (Accelerate `vDSP`) over the
-  last frame. Peak picking finds one bass voice (65–260 Hz) and up to four melody voices
-  (260–3800 Hz), keeping frequencies stable between frames so tones don't click. A jump in
-  low-frequency energy marks a kick. The overall level is mapped *relative to a slowly decaying
-  recent peak*, because loopback levels vary hugely between devices (a 64-channel BlackHole can be
-  40 dB quieter than a 2-channel one).
+  last frame. Spectral flatness separates tonal frames from noise, so cymbals, breath and distorted
+  guitars don't get amplified into a buzz; `--clarity` moves that cutoff. Peak picking then finds one
+  bass voice (55–240 Hz) and up to `--voices` melody notes (250–3800 Hz), preferring simple intervals
+  (octave, fifth, third) and dropping partials that are just harmonics of the bass. Pitches glide at
+  most ~6% per frame instead of jumping, so a moving melody swoops rather than clicking. On noisy
+  frames fewer (or no) melody notes are played; a jump in low-frequency energy marks a kick. The
+  overall level is mapped *relative to a slowly decaying recent peak*, because loopback levels vary
+  hugely between devices (a 64-channel BlackHole can be 40 dB quieter than a 2-channel one).
+  A square-root mix keeps the melody audible under a loud bass instead of leaving only a thump.
 - **Haptics** — each frame becomes one `MTActuationCreateFromDictionary` call mixing the tones as
   sine `Tones`, played with `MTActuationActuate` at a safe level. This is the same private
   `MultitouchSupport` path nospeaker uses.
